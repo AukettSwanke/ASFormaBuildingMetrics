@@ -95,6 +95,15 @@ interface Rebuild {
     copied: number;
 }
 
+/** A matched building that has floors in the file but none here (e.g. added as a shape by an earlier transfer). */
+interface Replacement {
+    pair: BuildingPair;
+    /** "Building 8 → Building 12 here: …" for the list. */
+    detail: string;
+    /** The building here, as the Metrics tab names it. */
+    here: string;
+}
+
 interface Preview {
     file: TransferFile;
     shift: Shift;
@@ -104,6 +113,7 @@ interface Preview {
     targetFunctions: BuildingFunction[];
     newFunctions: BuildingFunction[];
     rebuilds: Rebuild[];
+    replacements: Replacement[];
     /** Matched buildings whose functions can't be copied, with the reason. */
     skipped: string[];
 }
@@ -111,6 +121,16 @@ interface Preview {
 const label = (b: TransferBuilding) => b.name || `Building ${b.number}`;
 /** The name sent to Forma: every mesh building refused with an empty 400 had a "#" in its name. */
 const elementName = (b: TransferBuilding) => label(b).replace(/#/g, '').replace(/\s+/g, ' ').trim() || `Building ${b.number}`;
+
+const area = (m2: number) => Math.round(m2).toLocaleString('en-GB');
+
+/** One matched pair in words, with both sizes, so it can be checked in Forma. */
+const pairDetail = (pair: BuildingPair, source: TransferBuilding, target: TransferSource | undefined) =>
+    `${label(source)} → ${target ? `Building ${target.number}` : pair.target} here: ` +
+    (target
+        ? `height ${source.height.toFixed(1)} → ${target.height.toFixed(1)} m, footprint ${area(source.footprintArea)} → ${area(target.footprintArea)} m², `
+        : '') +
+    `${pair.distance.toFixed(1)} m apart`;
 
 const buildPreview = async (file: TransferFile, buildings: TransferSource[], onStep: (text: string) => void): Promise<Preview> => {
     const { shift } = detectShift(file.buildings, buildings);
@@ -124,7 +144,9 @@ const buildPreview = async (file: TransferFile, buildings: TransferSource[], onS
     const toTarget = (v: string | undefined) => mapFunction(v, file.buildingFunctions, afterFunctions);
 
     const rebuilds: Rebuild[] = [];
+    const replacements: Replacement[] = [];
     const skipped: string[] = [];
+    const byPath = new Map(buildings.map((b) => [b.path, b]));
     for (const [i, pair] of pairs.entries()) {
         const source = file.buildings[pair.source];
         if (source.floorStacks.length === 0) continue;
@@ -137,7 +159,8 @@ const buildPreview = async (file: TransferFile, buildings: TransferSource[], onS
             continue;
         }
         if (stacks.length === 0) {
-            skipped.push(`${label(source)}: the building here has no floor data, so its functions can't be set`);
+            const here = byPath.get(pair.target);
+            replacements.push({ pair, detail: pairDetail(pair, source, here), here: here ? `Building ${here.number}` : pair.target });
             continue;
         }
         for (const { target, source: from } of pairStacks(source.floorStacks, stacks, shift)) {
@@ -151,7 +174,7 @@ const buildPreview = async (file: TransferFile, buildings: TransferSource[], onS
             });
         }
     }
-    return { file, shift, pairs, missing, targetFunctions, newFunctions, rebuilds, skipped };
+    return { file, shift, pairs, missing, targetFunctions, newFunctions, rebuilds, replacements, skipped };
 };
 
 // -------------------------------------------------------------
@@ -176,6 +199,9 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
     const [doFunctions, setDoFunctions] = useState(true);
     const [doRebuild, setDoRebuild] = useState(true);
     const [doCreate, setDoCreate] = useState(false);
+    const [doReplace, setDoReplace] = useState(false);
+    /** Replacements chosen, by source index. */
+    const [toReplace, setToReplace] = useState<Set<number>>(new Set());
     const [selectedOnly, setSelectedOnly] = useState(false);
     const fileInput = useRef<HTMLInputElement>(null);
 
@@ -255,7 +281,11 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
         }
         setBusy('Matching buildings…');
         try {
-            setPreview(await buildPreview(parsed.file, buildings, setBusy));
+            const next = await buildPreview(parsed.file, buildings, setBusy);
+            // Pairs that differ in size may be a neighbour rather than the same building, so they start unticked.
+            setToReplace(new Set(next.replacements.filter((r) => !r.pair.differs).map((r) => r.pair.source)));
+            setDoReplace(false);
+            setPreview(next);
         } catch (err) {
             console.error(err);
             setError(`Could not read this proposal: ${message(err)}`);
@@ -279,7 +309,7 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
         try {
             // 1. Building functions the project lacks.
             let functions = preview.targetFunctions;
-            if ((doFunctions || doRebuild || doCreate) && preview.newFunctions.length) {
+            if ((doFunctions || doRebuild || doCreate || doReplace) && preview.newFunctions.length) {
                 setBusy('Adding building functions…');
                 let added = 0;
                 for (const f of preview.newFunctions) {
@@ -312,6 +342,36 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                 }
                 done.push(`functions set on ${plural(rebuilt, 'building')}`);
             }
+
+            // 2b. Matched buildings with no floors here: add the file's building (floors and functions), then remove the one here.
+            const replaced = new Map<string, string[]>(); // old path -> new paths
+            const chosen = doReplace ? preview.replacements.filter((r) => toReplace.has(r.pair.source)) : [];
+            for (const [i, r] of chosen.entries()) {
+                const b = file.buildings[r.pair.source];
+                setBusy(`Replacing building ${i + 1} of ${chosen.length}…`);
+                const added: string[] = [];
+                try {
+                    for (const stack of b.floorStacks) {
+                        const { urn } = await step('creating the building from its floors', () => Forma.elements.floorStack.createFromFloors(
+                            graphToFloorStack(stack.graph, ownSpaceProps(stack.graph), toTarget),
+                        ));
+                        const { path } = await step('placing it', () => Forma.elements.add({
+                            urn: urn as Urn, transform: shifted(stack.transform as Matrix, shift), name: b.name,
+                        }));
+                        added.push(path);
+                    }
+                } catch (e) {
+                    problems.push(`${label(b)}: ${message(e)}${added.length ? ' (part of it was added; the building here was kept)' : ''}`);
+                    continue;
+                }
+                try {
+                    await step('removing the building here', () => Forma.elements.remove({ path: r.pair.target }));
+                    replaced.set(r.pair.target, added);
+                } catch (e) {
+                    problems.push(`${label(b)}: added from the file, but ${message(e)}. Remove the old one (${r.here} here) by hand`);
+                }
+            }
+            if (chosen.length) done.push(`${plural(replaced.size, 'building')} replaced`);
 
             // 3. Buildings missing here.
             const created: { source: number; target: string }[] = [];
@@ -386,17 +446,33 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                 if (blocks.length) problems.push(`${plural(blocks.length, 'building')} added as plain extruded blocks (Forma refused their meshes, so the roof shape is lost): ${blocks.join(', ')}`);
             }
 
-            // 4. Categories, against the latest state, including buildings just added.
+            // 4. Categories, against the latest state, including buildings just added. A replaced building's values move to its replacement.
+            let current = assignments;
+            if (replaced.size) {
+                current = Object.fromEntries(Object.entries(assignments).map(([categoryId, byPath]) => {
+                    const next = { ...byPath };
+                    for (const [oldPath, newPaths] of replaced) {
+                        if (next[oldPath] === undefined) continue;
+                        for (const path of newPaths) next[path] = next[oldPath];
+                        delete next[oldPath];
+                    }
+                    return [categoryId, next];
+                }));
+            }
+            const pairsNow = preview.pairs.flatMap((pair) =>
+                (replaced.get(pair.target) ?? [pair.target]).map((target) => ({ source: pair.source, target })));
             if (doCategories) {
-                const plan = planCategoryTransfer(file.categories, file.buildings, [...preview.pairs, ...created], categories, assignments);
+                const plan = planCategoryTransfer(file.categories, file.buildings, [...pairsNow, ...created], categories, current);
                 onCategories(plan.categories, plan.assignments);
                 done.push(`categories set on ${plural(plan.changedBuildings, 'building')}`);
+            } else if (replaced.size) {
+                onCategories(categories, current);
             }
 
             setPreview(null);
             setNote(`Done: ${done.join(', ') || 'nothing to change'}.${problems.length ? '' : ' Check the result in Forma.'}`);
             if (problems.length) setError(`Some changes failed:\n${problems.join('\n')}`);
-            if (created.length || (doRebuild && preview.rebuilds.length)) onReload();
+            if (created.length || replaced.size || (doRebuild && preview.rebuilds.length)) onReload();
         } catch (e) {
             console.error(e);
             setError(`The transfer stopped part way: ${message(e)}${done.length ? ` (already done: ${done.join(', ')})` : ''}`);
@@ -410,7 +486,14 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
         ? `This project's site is offset from the file's by ${p.shift.x.toFixed(1)} m east and ${p.shift.y.toFixed(1)} m north; matching allows for it.`
         : null;
     const notMatchedHere = p ? buildings.length - p.pairs.length : 0;
-    const nothingChosen = !doCategories && !doFunctions && !doRebuild && !doCreate;
+    const nothingChosen = !doCategories && !doFunctions && !doRebuild && !doCreate && !(doReplace && toReplace.size);
+    const differing = p ? p.pairs.filter((x) => x.differs) : [];
+    const targetByPath = new Map(buildings.map((b) => [b.path, b]));
+    const toggleReplace = (source: number) => {
+        const next = new Set(toReplace);
+        if (next.has(source)) next.delete(source); else next.add(source);
+        setToReplace(next);
+    };
 
     return (
         <div class="section">
@@ -442,7 +525,17 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                     <ul>
                         <li>
                             <strong>{p.pairs.length} of {p.file.buildings.length}</strong> buildings in the file matched buildings here
-                            {p.pairs.some((x) => x.differs) && ` (${p.pairs.filter((x) => x.differs).length} differ in height or footprint by over 5%)`}
+                            {differing.length > 0 && ` (${differing.length} ${differing.length === 1 ? 'differs' : 'differ'} in height or footprint by over 5%)`}
+                            {differing.length > 0 && (
+                                <details class="transfer-list">
+                                    <summary>Show the {plural(differing.length, 'pair')} that {differing.length === 1 ? 'differs' : 'differ'}</summary>
+                                    <ul>
+                                        {differing.map((pair) => (
+                                            <li key={pair.source}>{pairDetail(pair, p.file.buildings[pair.source], targetByPath.get(pair.target))}</li>
+                                        ))}
+                                    </ul>
+                                </details>
+                            )}
                         </li>
                         {shiftText && <li>{shiftText}</li>}
                         {notMatchedHere > 0 && <li>{plural(notMatchedHere, 'building')} here not in the file are left alone</li>}
@@ -469,11 +562,43 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                             <input type="checkbox" checked={doCreate} onChange={() => setDoCreate(!doCreate)} />
                             Add {plural(p.missing.length, 'building')} from the file that {p.missing.length === 1 ? 'is' : 'are'} missing here
                         </label>
+                        {p.replacements.length > 0 && (
+                            <label class="check">
+                                <input type="checkbox" checked={doReplace} onChange={() => setDoReplace(!doReplace)} />
+                                Replace {toReplace.size} of {plural(p.replacements.length, 'matched building')} with no floors here
+                                by the file's, with floors and functions
+                            </label>
+                        )}
                     </div>
+                    {p.replacements.length > 0 && (
+                        <div class="transfer-replace">
+                            <p class="help">
+                                {plural(p.replacements.length, 'matched building')} {p.replacements.length === 1 ? 'has' : 'have'} floors
+                                in the file but none here (for example, added as a shape by an earlier transfer), so functions can't be
+                                set on {p.replacements.length === 1 ? 'it' : 'them'}. Replacing adds the file's building, moved by the site
+                                offset, then removes the one here; category values move across. Pairs that differ in size by over 5% start
+                                unticked, as they may be a neighbour: check them against the Metrics tab first.
+                            </p>
+                            <details class="transfer-list">
+                                <summary>Choose buildings to replace ({toReplace.size} of {p.replacements.length})</summary>
+                                <div class="row">
+                                    <button class="button-ghost" onClick={() => setToReplace(new Set(p.replacements.map((r) => r.pair.source)))}>Tick all</button>
+                                    <button class="button-ghost" onClick={() => setToReplace(new Set())}>Untick all</button>
+                                </div>
+                                {p.replacements.map((r) => (
+                                    <label class="check" key={r.pair.source}>
+                                        <input type="checkbox" checked={toReplace.has(r.pair.source)} onChange={() => toggleReplace(r.pair.source)} />
+                                        {r.detail}{r.pair.differs ? ' (differs)' : ''}
+                                    </label>
+                                ))}
+                            </details>
+                        </div>
+                    )}
                     <p class="help">
                         Setting functions rebuilds each of those buildings from its own floors here, with the functions
                         copied, and swaps it in. Its shape and position stay the same, but other data on the element
-                        (such as its name) may not carry over. Duplicate the proposal first if you want a fallback.
+                        (such as its name) may not carry over. Replacing and setting functions both change elements:
+                        duplicate the proposal first if you want a fallback.
                         {doRebuild && p.newFunctions.length > 0 && !doFunctions && ' Missing functions are added anyway when they are needed.'}
                     </p>
                     <div class="row">
