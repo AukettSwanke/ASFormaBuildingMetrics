@@ -214,6 +214,6 @@ export const Forma = {
         },
         replace: async (args: unknown) => { log('elements.replace', args); },
         add: async (args: unknown) => { log('elements.add', args); return { path: `root/added-${++created}` }; },
-        remove: async () => { log('elements.remove'); },
+        remove: async (args: unknown) => { log('elements.remove', args); },
     },
 };

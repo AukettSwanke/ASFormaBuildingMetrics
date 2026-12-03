@@ -218,4 +218,66 @@ const transferTests = async (openPage) => {
         && !assigned[phase.id]?.['root/b2'], { assigned, done });
     check('transfer: no page errors in the target project', target.errors.length === 0, target.errors.join(' | '));
     await target.context.close();
+
+    const taller = moved(triangles['root/b2']).map((v, i) => (i % 3 === 2 ? v * 21 / 18 : v));
+    await test('transfer, replace', () => replaceTests(openPage, text, moved(triangles['root/b1']), taller));
+};
+
+/**
+ * A project where an earlier transfer added building 1 as a shape (no floors) and building 2 is 3 m
+ * taller than in the file. Building 1 is offered for replacement, ticked; building 2 is listed as differing.
+ */
+const replaceTests = async (openPage, text, b1Triangles, b2Triangles) => {
+    const target = await openPage({
+        scene: {
+            buildings: { 'root/shape-1': b1Triangles, 'root/b2': b2Triangles },
+            functions: [...BUILT_INS, { id: 'f-shop', name: 'Retail', color: '#00ff00' }],
+            floors: {},
+            rootUrn: 'urn:adsk-forma-elements:proposal:pro_new:prop-10:1700000002',
+        },
+        storage: {
+            'categories.json': JSON.stringify({ version: 1, categories: [{ id: 'blk', name: 'Block', values: [{ id: 'a', name: 'A', color: '#abcdef' }] }] }),
+            'assignments-prop-10.json': JSON.stringify({ version: 1, assignments: { blk: { 'root/shape-1': 'a' } } }),
+        },
+    });
+    const tp = target.page;
+    await tp.locator('.building-row[role="button"]').first().waitFor({ timeout: 15000 });
+    await tp.getByRole('tab', { name: 'Data' }).click();
+    await tp.locator('input[type="file"][accept=".json,application/json"]').setInputFiles({ name: 'transfer.json', mimeType: 'application/json', buffer: Buffer.from(text) });
+    await tp.getByRole('heading', { name: 'Transfer preview' }).waitFor({ timeout: 10000 });
+    await tp.getByText(/^Show the 1 pair that differs$/).click();
+    await tp.getByText(/^Choose buildings to replace/).click();
+    const shots = new URL('../.out/shots/', import.meta.url);
+    await tp.locator('#panel-data').screenshot({ path: new URL('panel-transfer-replace.png', shots).pathname });
+    const preview = await tp.locator('.import-preview').innerText();
+    check('transfer, replace: the pair that differs is listed with both sizes',
+        /Building 2 → Building 2 here: height 18\.0 → 21\.0 m, footprint 400 → 400 m²/.test(preview), preview);
+    check('transfer, replace: a matched building with no floors is offered, ticked as it matches in size',
+        /Replace 1 of 1 matched building with no floors here/.test(preview) && /Building 1 → Building 1 here: height 30\.0 → 30\.0 m/.test(preview)
+        && !/Functions can't be copied/.test(preview), preview);
+    const callsOf = (name) => tp.evaluate((n) => globalThis.__formaCalls.filter((c) => c.name === n).map((c) => c.args), name);
+    check('transfer, replace: nothing changes before Apply', (await callsOf('elements.remove')).length === 0 && (await callsOf('elements.add')).length === 0);
+
+    await tp.getByLabel(/^Replace 1 of 1/).check();
+    await tp.getByRole('button', { name: 'Apply transfer' }).click();
+    await tp.getByText(/^Done:/).waitFor({ timeout: 10000 });
+    const done = await tp.getByText(/^Done:/).innerText();
+    const stacks = await callsOf('floorStack.createFromFloors');
+    const placed = await callsOf('elements.add');
+    const removed = await callsOf('elements.remove');
+    const units = stacks[0]?.plans.flatMap((p) => p.units.map((u) => u.functionId ?? null));
+    const t = placed[0]?.transform ?? [];
+    check('transfer, replace: the file\'s building is added with its functions, moved by the site offset, then the shape removed',
+        stacks.length === 1 && JSON.stringify(units) === JSON.stringify(['f-shop', 'residential', 'residential'])
+        && placed.length === 1 && t[12] === 7 && t[13] === 3 && JSON.stringify(removed) === JSON.stringify([{ path: 'root/shape-1' }])
+        && /1 building replaced/.test(done), { units, t, removed, done });
+    const stored = await tp.evaluate(() => globalThis.__storage);
+    const cats = JSON.parse(stored['categories.json'] ?? '{}').categories ?? [];
+    const assigned = JSON.parse(stored['assignments-prop-10.json'] ?? '{}').assignments ?? {};
+    const phase = cats.find((c) => c.name === 'Phase');
+    const newPath = 'root/added-2';
+    check('transfer, replace: category values move to the new building, and the file\'s are set on it',
+        assigned.blk?.[newPath] === 'a' && !assigned.blk?.['root/shape-1'] && phase && assigned[phase.id]?.[newPath], { assigned });
+    check('transfer, replace: no page errors', target.errors.length === 0, target.errors.join(' | '));
+    await target.context.close();
 };

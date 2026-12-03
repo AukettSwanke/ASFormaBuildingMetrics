@@ -553,6 +553,28 @@ button {
     margin-bottom: 0.4em;
 }
 
+.transfer-list {
+    margin-top: 0.4em;
+}
+
+    .transfer-list summary {
+        cursor: pointer;
+        color: var(--text-secondary);
+    }
+
+    .transfer-list > .check,
+    .transfer-list > .row {
+        margin-top: 0.4em;
+    }
+
+    .transfer-list ul {
+        margin: 0.4em 0 0;
+    }
+
+.transfer-replace {
+    margin-bottom: 0.4em;
+}
+
 .transfer-error {
     white-space: pre-line;
     color: var(--error-bg);
