@@ -68,6 +68,25 @@ export const runPanelTests = async ({ openPage }) => {
         check('data: CSV export downloads', /^building-metrics-\d{4}-\d\d-\d\d\.csv$/.test(download.suggestedFilename()),
             download.suggestedFilename());
         check('data: import is offered to editors', await page.getByRole('button', { name: 'Choose CSV…' }).isVisible());
+
+        // Export selected buildings only: a selected child element counts as its building.
+        const exportSection = page.locator('#panel-data .section').filter({ has: page.getByRole('heading', { name: 'Export', exact: true }) });
+        await exportSection.getByLabel('Export selected buildings only').check();
+        await page.evaluate(() => { globalThis.__formaScene.selection = []; });
+        await page.getByRole('button', { name: 'Download CSV' }).click();
+        await exportSection.getByText(/^No buildings selected/).waitFor({ timeout: 5000 });
+        check('data: with nothing selected, no CSV and a message', true);
+        await page.evaluate(() => { globalThis.__formaScene.selection = ['root/b3/floor-1', 'root/b1']; });
+        const [subset] = await Promise.all([
+            page.waitForEvent('download'),
+            page.getByRole('button', { name: 'Download CSV' }).click(),
+        ]);
+        const csv = readFileSync(await subset.path(), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+        const ids = csv.slice(1).map((line) => line.split(',').at(-1).replace(/"/g, '')).sort();
+        check('data: CSV of selected buildings only (a child counts as its building)',
+            ids.join('|') === 'root/b1|root/b3' && await exportSection.getByText(/CSV with 2 selected buildings created/).isVisible(), csv);
+        await exportSection.getByLabel('Export selected buildings only').uncheck();
+        await page.evaluate(() => { globalThis.__formaScene.selection = []; });
     });
 
     check('panel: no page errors', errors.length === 0, errors.join(' | '));
@@ -118,6 +137,25 @@ const transferTests = async (openPage) => {
         byPath['root/b1'].floorStacks.length === 1 && !byPath['root/b1'].mesh && byPath['root/b2'].mesh && byPath['root/b3'].floorStacks.length === 0
         && file.buildingFunctions.some((f) => f.name === 'Retail'));
     check('transfer: categories exported by name', byPath['root/b1'].values.Phase === 'Phase 1' && !byPath['root/b2'].values.Phase, byPath['root/b2'].values);
+
+    // Export again, selected buildings only.
+    const transferSection = page.locator('#panel-data .section').filter({ has: page.getByRole('heading', { name: 'Copy to another project' }) });
+    await transferSection.getByLabel('Export selected buildings only').check();
+    await page.evaluate(() => { globalThis.__formaScene.selection = ['root/b2'] });
+    const [subset] = await Promise.all([
+        page.waitForEvent('download'),
+        page.getByRole('button', { name: 'Export transfer file' }).click(),
+    ]);
+    const subsetFile = JSON.parse(readFileSync(await subset.path(), 'utf8'));
+    check('transfer: export of selected buildings only',
+        subsetFile.buildings.map((b) => b.path).join('|') === 'root/b2' && await transferSection.getByText(/1 selected building created/).isVisible(),
+        subsetFile.buildings.map((b) => b.path));
+    await page.evaluate(() => { globalThis.__formaScene.selection = [] });
+    await page.getByRole('button', { name: 'Export transfer file' }).click();
+    await transferSection.getByText(/^No buildings selected/).waitFor({ timeout: 5000 });
+    check('transfer: with nothing selected, no file and a message', true);
+    await transferSection.getByLabel('Export selected buildings only').uncheck();
+
     const triangles = await page.evaluate(() => Object.fromEntries(Object.entries(globalThis.__formaScene.buildings).map(([k, v]) => [k, [...v]])));
     check('transfer: no page errors in the source project', source.errors.length === 0, source.errors.join(' | '));
     await source.context.close();

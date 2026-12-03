@@ -157,10 +157,12 @@ const buildPreview = async (file: TransferFile, buildings: TransferSource[], onS
 // -------------------------------------------------------------
 // Component
 // -------------------------------------------------------------
-export function TransferSection({ buildings, categories, assignments, canEdit, disabled, onCategories, onReload }: {
+export function TransferSection({ buildings, categories, assignments, selectedPaths, canEdit, disabled, onCategories, onReload }: {
     buildings: TransferSource[];
     categories: Category[];
     assignments: Assignments;
+    /** Building paths for the current Forma selection. */
+    selectedPaths: () => Promise<string[]>;
     canEdit: boolean;
     disabled: boolean;
     onCategories: (categories: Category[], assignments: Assignments) => void;
@@ -174,6 +176,7 @@ export function TransferSection({ buildings, categories, assignments, canEdit, d
     const [doFunctions, setDoFunctions] = useState(true);
     const [doRebuild, setDoRebuild] = useState(true);
     const [doCreate, setDoCreate] = useState(false);
+    const [selectedOnly, setSelectedOnly] = useState(false);
     const fileInput = useRef<HTMLInputElement>(null);
 
     // ---- Export ----
@@ -182,11 +185,20 @@ export function TransferSection({ buildings, categories, assignments, canEdit, d
         setNote(null);
         setError(null);
         try {
+            let chosen = buildings;
+            if (selectedOnly) {
+                const paths = new Set(await selectedPaths());
+                chosen = buildings.filter((b) => paths.has(b.path));
+                if (chosen.length === 0) {
+                    setNote('No buildings selected. Select buildings in Forma first, or untick Export selected buildings only.');
+                    return;
+                }
+            }
             const buildingFunctions = await readFunctions();
             const out: TransferBuilding[] = [];
             let withFloors = 0, failed = 0;
-            for (const [i, b] of buildings.entries()) {
-                setBusy(`Reading building ${i + 1} of ${buildings.length}…`);
+            for (const [i, b] of chosen.entries()) {
+                setBusy(`Reading building ${i + 1} of ${chosen.length}…`);
                 const values: Record<string, string> = {};
                 for (const c of categories) {
                     const v = c.values.find((x) => x.id === assignments[c.id]?.[b.path]);
@@ -216,7 +228,7 @@ export function TransferSection({ buildings, categories, assignments, canEdit, d
             };
             download(`forma-transfer-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(file));
             setNote(
-                `Transfer file with ${plural(out.length, 'building')} created (${withFloors} with floor functions` +
+                `Transfer file with ${plural(out.length, selectedOnly ? 'selected building' : 'building')} created (${withFloors} with floor functions` +
                 `${failed ? `, ${failed} could not be read` : ''}). Open the other project's matching proposal and import it there.`,
             );
         } catch (e) {
@@ -409,6 +421,10 @@ export function TransferSection({ buildings, categories, assignments, canEdit, d
                 position. It carries your categories, Forma's building functions and, if you choose, buildings
                 the other proposal lacks. Do one proposal at a time.
             </p>
+            <label class="check check--option">
+                <input type="checkbox" checked={selectedOnly} onChange={() => setSelectedOnly(!selectedOnly)} />
+                Export selected buildings only
+            </label>
             <div class="actions">
                 <button onClick={exportFile} disabled={disabled || !!busy}>Export transfer file</button>
                 {canEdit && (

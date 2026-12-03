@@ -818,6 +818,12 @@ input[type="color"] {
     cursor: pointer;
 }
 
+/* An option set before the section's buttons */
+.check--option {
+    display: flex;
+    margin-top: 0.8em;
+}
+
 /* Short explanatory text under a control or section */
 .help {
     color: var(--text-secondary);

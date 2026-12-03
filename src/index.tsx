@@ -599,6 +599,7 @@ function App() {
 
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [exportMessage, setExportMessage] = useState<string | null>(null);
+    const [exportSelectedOnly, setExportSelectedOnly] = useState(false);
     /** Parsed rows of a file or paste waiting for the user to apply or cancel. */
     const [importRows, setImportRows] = useState<string[][] | null>(null);
     const [showPaste, setShowPaste] = useState<boolean>(false);
@@ -1010,10 +1011,25 @@ function App() {
     }, [activeCategory, assignments, buildingData]);
 
     // --------- EXPORT ---------
-    const exportCsv = () => {
+    /** The buildings to export: all, or only those selected in Forma. Null (with a message) when none are selected. */
+    const buildingsToExport = async (): Promise<BuildingData[] | null> => {
+        if (!exportSelectedOnly) return buildingData;
+        const paths = new Set(await selectedBuildingPaths());
+        if (paths.size === 0) {
+            setExportMessage('No buildings selected. Select buildings in Forma first, or untick Export selected buildings only.');
+            return null;
+        }
+        return buildingData.filter((b) => paths.has(b.path));
+    };
+    const exportedWhat = (n: number) =>
+        `${n} ${exportSelectedOnly ? 'selected ' : ''}building${n === 1 ? '' : 's'}`;
+
+    const exportCsv = async () => {
         try {
-            downloadCsv(toCsv(buildExportRows(buildingData, categories, assignments)));
-            setExportMessage(`CSV with ${buildingData.length} buildings created. If no download appeared, use Copy Table.`);
+            const rows = await buildingsToExport();
+            if (!rows) return;
+            downloadCsv(toCsv(buildExportRows(rows, categories, assignments)));
+            setExportMessage(`CSV with ${exportedWhat(rows.length)} created. If no download appeared, use Copy Table.`);
         } catch (error) {
             console.error(error);
             setErrorMessage('Failed to create the CSV file. Try Copy Table instead.');
@@ -1022,8 +1038,10 @@ function App() {
 
     const copyTable = async () => {
         try {
-            await copyText(toTsv(buildExportRows(buildingData, categories, assignments)));
-            setExportMessage(`Copied ${buildingData.length} buildings. Paste into Excel.`);
+            const rows = await buildingsToExport();
+            if (!rows) return;
+            await copyText(toTsv(buildExportRows(rows, categories, assignments)));
+            setExportMessage(`Copied ${exportedWhat(rows.length)}. Paste into Excel.`);
         } catch (error) {
             console.error(error);
             setErrorMessage('Copying to the clipboard was blocked. Try Download CSV instead.');
@@ -1289,6 +1307,10 @@ function App() {
                         One row per building, with the measured values and your categories. The Forma ID column
                         lets you import category changes back.
                     </p>
+                    <label class="check check--option">
+                        <input type="checkbox" checked={exportSelectedOnly} onChange={() => setExportSelectedOnly(!exportSelectedOnly)} />
+                        Export selected buildings only
+                    </label>
                     <div class="actions">
                         <button onClick={exportCsv} disabled={busyAll}>Download CSV</button>
                         <button class="button-ghost" onClick={copyTable} disabled={busyAll}>Copy table</button>
@@ -1344,6 +1366,7 @@ function App() {
                     buildings={buildingData}
                     categories={categories}
                     assignments={assignments}
+                    selectedPaths={selectedBuildingPaths}
                     canEdit={canEdit && categoriesReady}
                     disabled={busyAll}
                     onCategories={(nextCategories, nextAssignments) => {
