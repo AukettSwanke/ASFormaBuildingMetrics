@@ -28,6 +28,22 @@ export interface FormaScene {
     functions: { id: string; name: string; color?: string }[];
     /** Floor data (`graphBuilding`) per building path, as rectangles, with the element's world transform. */
     floors: Record<string, { levels: GraphSpec[]; transform?: number[] }>;
+    /** Top-level elements other than buildings, by key under the root (path `root/<key>`). */
+    others: Record<string, StubElement>;
+    /** Blob data for linked representations, by blob ID. */
+    blobs: Record<string, number[]>;
+}
+
+/** A non-building element. Give two children the same `urn` to have them share one element (instances). */
+export interface StubElement {
+    urn?: string;
+    category?: string;
+    name?: string;
+    /** World transform when top-level; ignored for children (use the child's own transform). */
+    transform?: number[];
+    representations?: Record<string, unknown>;
+    children?: { key: string; transform?: number[]; element: StubElement }[];
+    exportable?: boolean;
 }
 
 const BUILT_IN_FUNCTIONS = [
@@ -52,6 +68,8 @@ const defaultScene = (): FormaScene => ({
     rootUrn: 'urn:adsk-forma-elements:proposal:pro_test:proposal-1:1700000000',
     functions: [...BUILT_IN_FUNCTIONS],
     floors: {},
+    others: {},
+    blobs: {},
 });
 
 const g = globalThis as any;
@@ -92,6 +110,39 @@ const footprintOf = (position: Float32Array) => {
 };
 
 let created = 0;
+let uploads = 0;
+let integrated = 0;
+
+/** The proposal as `elements.get` returns it: the root, its buildings and its other elements, by URN. */
+const elementTree = () => {
+    const elements: Record<string, any> = {};
+    const put = (el: StubElement, fallbackUrn: string): string => {
+        const urn = el.urn ?? fallbackUrn;
+        if (elements[urn]) return urn;
+        elements[urn] = {
+            urn,
+            properties: { ...(el.category ? { category: el.category } : {}), ...(el.name ? { name: el.name } : {}) },
+            representations: el.representations ?? {},
+            ...(el.exportable === false ? { metadata: { licensing: { exportable: false, attributions: [], licenseUrl: '', providerDescriptionUrl: '' } } } : {}),
+            children: (el.children ?? []).map((c) => ({ urn: put(c.element, `${urn}~${c.key}`), key: c.key, ...(c.transform ? { transform: c.transform } : {}) })),
+        };
+        return urn;
+    };
+    const children = [
+        ...Object.keys(scene().buildings).map((path) => {
+            const urn = urnOf(path);
+            elements[urn] = {
+                urn, properties: { category: 'building' },
+                representations: scene().floors[path] ? { graphBuilding: { type: 'linked' } } : {}, children: [],
+            };
+            return { urn, key: path.replace(/^root\//, '') };
+        }),
+        ...Object.entries(scene().others).map(([key, el]) => ({ urn: put(el, urnOf(`root/${key}`)), key })),
+    ];
+    const root = { urn: scene().rootUrn, properties: { category: 'proposal' }, children };
+    elements[root.urn] = root;
+    return elements;
+};
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const urnOf = (path: string) => `urn:adsk-forma-elements:stub:pro_test:${path.replace(/\//g, '~')}:1`;
 const pathOf = (urn: string) => urn.split(':')[4]?.replace(/~/g, '/') ?? '';
@@ -165,8 +216,15 @@ export const Forma = {
         },
     },
     integrateElements: {
-        uploadFile: async () => { log('integrateElements.uploadFile'); return { blobId: 'blob-1' }; },
-        createElementV2: async (args: unknown) => { log('integrateElements.createElementV2', args); return { urn: 'urn:test:element:1' }; },
+        uploadFile: async ({ data }: { data: string | ArrayBuffer }) => {
+            const bytes = typeof data === 'string' ? [...new TextEncoder().encode(data)] : [...new Uint8Array(data)];
+            log('integrateElements.uploadFile', { bytes: bytes.length <= 64 ? bytes : bytes.length });
+            return { blobId: `blob-${++uploads}`, fileId: `file-${uploads}` };
+        },
+        createElementV2: async (args: unknown) => {
+            log('integrateElements.createElementV2', args);
+            return { urn: `urn:adsk-forma-elements:integrate:pro_test:element-${++integrated}:1` };
+        },
     },
     settings: {
         get: async () => ({ buildingFunctions: structuredClone(scene().functions) }),
@@ -190,7 +248,22 @@ export const Forma = {
             };
             return { element, elements: { [element.urn]: element } };
         },
-        getWorldTransform: async ({ path }: { path: string }) => ({ transform: [...(scene().floors[path]?.transform ?? IDENTITY)] }),
+        get: async ({ urn }: { urn: string; recursive?: boolean }) => {
+            await tick();
+            const elements = elementTree();
+            if (!elements[urn]) throw new Error(`No element ${urn}`);
+            return { element: elements[urn], elements };
+        },
+        blobs: {
+            get: async ({ blobId }: { blobId: string }) => {
+                const data = scene().blobs[blobId];
+                if (!data) throw new Error(`No blob ${blobId}`);
+                return { data: Uint8Array.from(data).buffer };
+            },
+        },
+        getWorldTransform: async ({ path }: { path: string }) => ({
+            transform: [...(scene().floors[path]?.transform ?? scene().others[path.replace(/^root\//, '')]?.transform ?? IDENTITY)],
+        }),
         representations: {
             graphBuilding: async ({ urn }: { urn: string }) => {
                 const floors = scene().floors[pathOf(urn)];

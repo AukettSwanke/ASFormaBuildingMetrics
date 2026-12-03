@@ -567,6 +567,10 @@ button {
         margin-top: 0.4em;
     }
 
+    .transfer-list > .check {
+        display: flex;
+    }
+
     .transfer-list ul {
         margin: 0.4em 0 0;
     }

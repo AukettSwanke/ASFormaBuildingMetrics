@@ -1,5 +1,7 @@
 import type { Assignments, Category, CategoryValue } from "./categories";
 import { newId } from "./categories";
+import { CopiedElement, ElementDef, parseCopiedElements } from "./elementCopy";
+import { SavedPreset, sanitisePreset } from "./presets";
 
 // =============================================================
 // PROJECT TRANSFER (pure)
@@ -9,7 +11,8 @@ import { newId } from "./categories";
 // =============================================================
 
 export const TRANSFER_FORMAT = 'as-forma-building-transfer';
-export const TRANSFER_VERSION = 1;
+/** 2 adds other elements and render presets; version 1 files still read. */
+export const TRANSFER_VERSION = 2;
 
 /** Forma's built-in building function IDs, the same in every project. */
 export const BUILT_IN_FUNCTIONS = new Set(['residential', 'commercial', 'unspecified']);
@@ -70,6 +73,11 @@ export interface TransferFile {
     buildingFunctions: BuildingFunction[];
     categories: Category[];
     buildings: TransferBuilding[];
+    /** Other top-level elements (site limits, zones, roads, vegetation…) and their definitions. See elementCopy.ts. */
+    elementDefs: Record<string, ElementDef>;
+    elements: CopiedElement[];
+    /** Saved render presets. */
+    renderPresets: SavedPreset[];
 }
 
 const isObj = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null;
@@ -91,7 +99,13 @@ export const parseTransferFile = (text: string): { ok: true; file: TransferFile 
     }
     const buildings = Array.isArray(json.buildings) ? json.buildings.filter((b: any) =>
         isObj(b) && typeof b.path === 'string' && isObj(b.centre) && isNum(b.centre.x) && isNum(b.centre.y) && isNum(b.height)) : [];
-    if (buildings.length === 0) return { ok: false, error: 'The transfer file has no buildings.' };
+    const { defs: elementDefs, elements } = parseCopiedElements(json.elementDefs, json.elements);
+    const renderPresets = Array.isArray(json.renderPresets)
+        ? json.renderPresets.map((p: unknown) => sanitisePreset(p)).filter((p: SavedPreset | null): p is SavedPreset => p !== null)
+        : [];
+    if (buildings.length === 0 && elements.length === 0 && renderPresets.length === 0) {
+        return { ok: false, error: 'The transfer file has nothing to import.' };
+    }
     return {
         ok: true,
         file: {
@@ -119,6 +133,9 @@ export const parseTransferFile = (text: string): { ok: true; file: TransferFile 
                 functionId: typeof b.functionId === 'string' ? b.functionId : undefined,
                 mesh: typeof b.mesh === 'string' ? b.mesh : undefined,
             })),
+            elementDefs,
+            elements,
+            renderPresets,
         },
     };
 };

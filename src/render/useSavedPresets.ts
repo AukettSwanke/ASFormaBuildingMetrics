@@ -7,7 +7,7 @@ import { newId } from '../categories';
 import {
     MAX_PRESETS, SavedPreset, cleanName, mergeImported, nameTaken, parsePresetFile, serialisePresets, toLook,
 } from '../presets';
-import { loadRenderPresets, saveRenderPresets } from '../presetStorage';
+import { PRESETS_CHANGED, loadRenderPresets, saveRenderPresets } from '../presetStorage';
 import { downloadBlob } from './shared';
 
 /** How long a Delete click stays armed waiting for the confirming click. */
@@ -28,12 +28,15 @@ export function useSavedPresets({ style, presetName, setPresetName }: {
     const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
     useEffect(() => {
-        loadRenderPresets()
+        const load = () => loadRenderPresets()
             .then(setSaved)
             .catch((error) => {
                 console.error(error);
                 setMessage('Saved presets could not be loaded from the Forma project.');
             });
+        void load();
+        window.addEventListener(PRESETS_CHANGED, load);
+        return () => window.removeEventListener(PRESETS_CHANGED, load);
     }, []);
 
     /** Stores the list in the project; on failure the list on screen is kept and the user is told. */
