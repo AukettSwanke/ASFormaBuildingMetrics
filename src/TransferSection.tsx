@@ -8,6 +8,10 @@ import {
     functionsChange, graphToFloorStack, mapFunction, matchBuildings, ownSpaceProps, pairStacks, parseTransferFile,
     meshToBlock, planCategoryTransfer, planFunctions, shifted,
 } from "./transfer";
+import { CategoryPlan, categoryLabel, planElementCopy } from "./elementCopy";
+import { Scan, TopLevel, addElement, elementCreator, readElements, scanTopLevel } from "./elementCopyForma";
+import { SavedPreset, mergeImported } from "./presets";
+import { PRESETS_CHANGED, loadRenderPresets, saveRenderPresets } from "./presetStorage";
 
 // =============================================================
 // COPY TO ANOTHER PROJECT (Data tab)
@@ -116,7 +120,27 @@ interface Preview {
     replacements: Replacement[];
     /** Matched buildings whose functions can't be copied, with the reason. */
     skipped: string[];
+    /** Other elements in the file, per category: what to add and what is already here. */
+    elementPlans: CategoryPlan[];
+    /** Render presets in the file that this project lacks (same name and look counts as present). */
+    newPresets: SavedPreset[];
+    existingPresets: SavedPreset[];
 }
+
+/** Same name and same look: an imported preset that is already saved here. */
+const samePreset = (a: SavedPreset, b: SavedPreset) =>
+    a.name.trim().toLowerCase() === b.name.trim().toLowerCase() && JSON.stringify(a.look) === JSON.stringify(b.look);
+
+/** Element categories in a scan, with how many of each can be copied. */
+const summarise = (items: TopLevel[]) => {
+    const by = new Map<string, { category: string; label: string; count: number; locked: number }>();
+    for (const item of items) {
+        let c = by.get(item.category);
+        if (!c) by.set(item.category, c = { category: item.category, label: categoryLabel(item.category), count: 0, locked: 0 });
+        if (item.exportable) c.count++; else c.locked++;
+    }
+    return [...by.values()].sort((a, b) => a.label.localeCompare(b.label));
+};
 
 const label = (b: TransferBuilding) => b.name || `Building ${b.number}`;
 /** The name sent to Forma: every mesh building refused with an empty 400 had a "#" in its name. */
@@ -174,7 +198,23 @@ const buildPreview = async (file: TransferFile, buildings: TransferSource[], onS
             });
         }
     }
-    return { file, shift, pairs, missing, targetFunctions, newFunctions, rebuilds, replacements, skipped };
+    // Other elements: compare with this proposal's elements of the same categories, read the same way.
+    let elementPlans: CategoryPlan[] = [];
+    if (file.elements.length) {
+        onStep('Reading other elements here…');
+        const scan = await scanTopLevel(buildings.map((b) => b.path));
+        const wanted = new Set(file.elements.map((e) => e.category));
+        const here = scan.items.filter((t) => wanted.has(t.category) && t.exportable);
+        const { elements: targetElements } = await readElements(here, scan, (n) => onStep(`Reading other elements here, ${n} of ${here.length}…`));
+        elementPlans = planElementCopy(file.elements, targetElements, shift);
+    }
+    let existingPresets: SavedPreset[] = [];
+    if (file.renderPresets.length) existingPresets = await loadRenderPresets();
+    const newPresets = file.renderPresets.filter((p) => !existingPresets.some((q) => samePreset(p, q)));
+    return {
+        file, shift, pairs, missing, targetFunctions, newFunctions, rebuilds, replacements, skipped,
+        elementPlans, newPresets, existingPresets,
+    };
 };
 
 // -------------------------------------------------------------
@@ -203,6 +243,14 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
     /** Replacements chosen, by source index. */
     const [toReplace, setToReplace] = useState<Set<number>>(new Set());
     const [selectedOnly, setSelectedOnly] = useState(false);
+    // Export: other elements and presets to include.
+    const [scan, setScan] = useState<Scan | 'loading' | { error: string } | null>(null);
+    const [exportCategories, setExportCategories] = useState<Set<string>>(new Set());
+    const [presetCount, setPresetCount] = useState<number | null>(null);
+    const [exportPresets, setExportPresets] = useState(false);
+    // Import: other element categories and presets to add.
+    const [importCategories, setImportCategories] = useState<Set<string>>(new Set());
+    const [doPresets, setDoPresets] = useState(true);
     const fileInput = useRef<HTMLInputElement>(null);
 
     // ---- Export ----
@@ -212,10 +260,12 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
         setError(null);
         try {
             let chosen = buildings;
+            const scanned = scan && scan !== 'loading' && 'items' in scan ? scan : null;
+            const otherItems = scanned ? scanned.items.filter((t) => t.exportable && exportCategories.has(t.category)) : [];
             if (selectedOnly) {
                 const paths = new Set(await selectedPaths());
                 chosen = buildings.filter((b) => paths.has(b.path));
-                if (chosen.length === 0) {
+                if (chosen.length === 0 && otherItems.length === 0 && !exportPresets) {
                     setNote('No buildings selected. Select buildings in Forma first, or untick Export selected buildings only.');
                     return;
                 }
@@ -248,14 +298,25 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                     footprintArea: b.footprintArea, values, floorStacks, functionId, mesh,
                 });
             }
+            let others: { defs: TransferFile['elementDefs']; elements: TransferFile['elements'] } = { defs: {}, elements: [] };
+            if (scanned && otherItems.length) {
+                others = await readElements(otherItems, scanned, (n) => setBusy(`Reading other elements, ${n} of ${otherItems.length}…`));
+            }
+            const renderPresets = exportPresets ? await loadRenderPresets() : [];
             const file: TransferFile = {
                 format: TRANSFER_FORMAT, version: TRANSFER_VERSION, exportedAt: new Date().toISOString(),
                 buildingFunctions, categories, buildings: out,
+                elementDefs: others.defs, elements: others.elements, renderPresets,
             };
             download(`forma-transfer-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(file));
+            const extras = [
+                ...summarise(otherItems).map((c) => `${c.label.toLowerCase()} (${c.count})`),
+                ...(renderPresets.length ? [plural(renderPresets.length, 'render preset')] : []),
+            ];
             setNote(
                 `Transfer file with ${plural(out.length, selectedOnly ? 'selected building' : 'building')} created (${withFloors} with floor functions` +
-                `${failed ? `, ${failed} could not be read` : ''}). Open the other project's matching proposal and import it there.`,
+                `${failed ? `, ${failed} could not be read` : ''})${extras.length ? `, plus ${extras.join(', ')}` : ''}. ` +
+                'Open the other project\'s matching proposal and import it there.',
             );
         } catch (e) {
             console.error(e);
@@ -263,6 +324,28 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
         } finally {
             setBusy(null);
         }
+    };
+
+    /** Lists the proposal's other elements and saved presets, the first time the choice is opened. */
+    const findOthers = async () => {
+        if (scan) return;
+        setScan('loading');
+        try {
+            const [found, presets] = await Promise.all([
+                scanTopLevel(buildings.map((b) => b.path)),
+                loadRenderPresets().catch(() => [] as SavedPreset[]),
+            ]);
+            setScan(found);
+            setPresetCount(presets.length);
+        } catch (e) {
+            console.error(e);
+            setScan({ error: message(e) });
+        }
+    };
+    const toggle = (set: Set<string>, value: string, update: (next: Set<string>) => void) => {
+        const next = new Set(set);
+        if (next.has(value)) next.delete(value); else next.add(value);
+        update(next);
     };
 
     // ---- Import: preview ----
@@ -285,6 +368,8 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
             // Pairs that differ in size may be a neighbour rather than the same building, so they start unticked.
             setToReplace(new Set(next.replacements.filter((r) => !r.pair.differs).map((r) => r.pair.source)));
             setDoReplace(false);
+            setImportCategories(new Set());
+            setDoPresets(true);
             setPreview(next);
         } catch (err) {
             console.error(err);
@@ -446,6 +531,44 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                 if (blocks.length) problems.push(`${plural(blocks.length, 'building')} added as plain extruded blocks (Forma refused their meshes, so the roof shape is lost): ${blocks.join(', ')}`);
             }
 
+            // 3b. Other elements (site limits, zones, roads…), each recreated from the file and moved by the site offset.
+            const elementPlans = preview.elementPlans.filter((c) => importCategories.has(c.category) && c.toAdd.length);
+            if (elementPlans.length) {
+                const create = elementCreator(file.elementDefs);
+                const total = elementPlans.reduce((n, c) => n + c.toAdd.length, 0);
+                let n = 0;
+                for (const plan of elementPlans) {
+                    let added = 0;
+                    for (const index of plan.toAdd) {
+                        setBusy(`Adding other elements, ${++n} of ${total}…`);
+                        const element = file.elements[index];
+                        try {
+                            await step(`adding ${element.name ?? plan.label.toLowerCase()}`, () => addElement(element, create, shift));
+                            added++;
+                        } catch (e) {
+                            problems.push(`${plan.label}: ${message(e)}`);
+                        }
+                    }
+                    done.push(`${plan.label.toLowerCase()} added (${added})`);
+                }
+            }
+
+            // 3c. Render presets: new ones after the existing ones, a clashing name renamed.
+            if (doPresets && preview.newPresets.length) {
+                setBusy('Adding render presets…');
+                try {
+                    const current = await loadRenderPresets();
+                    const fresh = preview.newPresets.filter((p) => !current.some((q) => samePreset(p, q)));
+                    const merged = mergeImported(current, fresh, () => Math.random().toString(36).slice(2, 10));
+                    await saveRenderPresets(merged.presets);
+                    window.dispatchEvent(new Event(PRESETS_CHANGED));
+                    done.push(`${plural(merged.added, 'render preset')} added`);
+                    if (merged.dropped) problems.push(`${plural(merged.dropped, 'render preset')} not added: the project already has the most it can hold`);
+                } catch (e) {
+                    problems.push(`Render presets: ${message(e)}`);
+                }
+            }
+
             // 4. Categories, against the latest state, including buildings just added. A replaced building's values move to its replacement.
             let current = assignments;
             if (replaced.size) {
@@ -486,7 +609,9 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
         ? `This project's site is offset from the file's by ${p.shift.x.toFixed(1)} m east and ${p.shift.y.toFixed(1)} m north; matching allows for it.`
         : null;
     const notMatchedHere = p ? buildings.length - p.pairs.length : 0;
-    const nothingChosen = !doCategories && !doFunctions && !doRebuild && !doCreate && !(doReplace && toReplace.size);
+    const nothingChosen = !doCategories && !doFunctions && !doRebuild && !doCreate && !(doReplace && toReplace.size)
+        && !(p?.elementPlans.some((c) => importCategories.has(c.category) && c.toAdd.length)) && !(doPresets && p?.newPresets.length);
+    const scanned = scan && scan !== 'loading' && 'items' in scan ? summarise(scan.items) : null;
     const differing = p ? p.pairs.filter((x) => x.differs) : [];
     const targetByPath = new Map(buildings.map((b) => [b.path, b]));
     const toggleReplace = (source: number) => {
@@ -508,6 +633,33 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                 <input type="checkbox" checked={selectedOnly} onChange={() => setSelectedOnly(!selectedOnly)} />
                 Export selected buildings only
             </label>
+            <details class="transfer-list" onToggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open) void findOthers(); }}>
+                <summary>Also export other elements and render presets</summary>
+                {scan === 'loading' && <p class="help" role="status">Looking for other elements…</p>}
+                {scan && scan !== 'loading' && 'error' in scan && <p class="help transfer-error">Could not list other elements: {scan.error}</p>}
+                {scanned && scanned.length === 0 && <p class="help">This proposal has no other elements to export.</p>}
+                {scanned?.map((c) => (
+                    <label class="check" key={c.category}>
+                        <input
+                            type="checkbox" checked={exportCategories.has(c.category)} disabled={c.count === 0}
+                            onChange={() => toggle(exportCategories, c.category, setExportCategories)}
+                        />
+                        {c.label} ({c.count}{c.locked ? `; ${c.locked} licensed, can't be exported` : ''})
+                    </label>
+                ))}
+                {presetCount !== null && (
+                    <label class="check">
+                        <input type="checkbox" checked={exportPresets} disabled={presetCount === 0} onChange={() => setExportPresets(!exportPresets)} />
+                        Render presets ({presetCount} saved)
+                    </label>
+                )}
+                {scanned && (
+                    <p class="help">
+                        Each element is copied as it is, with its position, whatever is selected. Only elements stored in the
+                        proposal are listed: anything Forma keeps elsewhere is not.
+                    </p>
+                )}
+            </details>
             <div class="actions">
                 <button onClick={exportFile} disabled={disabled || !!busy}>Export transfer file</button>
                 {canEdit && (
@@ -562,6 +714,22 @@ export function TransferSection({ buildings, categories, assignments, selectedPa
                             <input type="checkbox" checked={doCreate} onChange={() => setDoCreate(!doCreate)} />
                             Add {plural(p.missing.length, 'building')} from the file that {p.missing.length === 1 ? 'is' : 'are'} missing here
                         </label>
+                        {p.elementPlans.map((c) => (
+                            <label class="check" key={c.category}>
+                                <input
+                                    type="checkbox" checked={importCategories.has(c.category)} disabled={c.toAdd.length === 0}
+                                    onChange={() => toggle(importCategories, c.category, setImportCategories)}
+                                />
+                                {c.label}: add {c.toAdd.length}{c.alreadyHere ? `, ${c.alreadyHere} already here` : ''}
+                            </label>
+                        ))}
+                        {p.file.renderPresets.length > 0 && (
+                            <label class="check">
+                                <input type="checkbox" checked={doPresets} disabled={p.newPresets.length === 0} onChange={() => setDoPresets(!doPresets)} />
+                                Add {plural(p.newPresets.length, 'render preset')}
+                                {p.newPresets.length < p.file.renderPresets.length && `, ${p.file.renderPresets.length - p.newPresets.length} already here`}
+                            </label>
+                        )}
                         {p.replacements.length > 0 && (
                             <label class="check">
                                 <input type="checkbox" checked={doReplace} onChange={() => setDoReplace(!doReplace)} />

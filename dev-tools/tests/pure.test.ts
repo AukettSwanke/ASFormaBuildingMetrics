@@ -15,6 +15,7 @@ import {
     FLOOR_STACK_ID, GraphBuilding, Placed, copySpaceFunctions, decodeMesh, detectShift, encodeMesh, graphToFloorStack, mapFunction,
     matchBuildings, meshToBlock, ownSpaceProps, parseTransferFile, planCategoryTransfer, planFunctions,
 } from '../../src/transfer';
+import { ElementDef, categoryLabel, elementHash, fromBase64, parseCopiedElements, planElementCopy, toBase64 } from '../../src/elementCopy';
 
 const LONDON: [number, number] = [51.5072, -0.1276];
 
@@ -301,6 +302,52 @@ export const run = async () => {
         check('transfer: other JSON files are refused with a reason',
             !parseTransferFile('{"a":1}').ok && !parseTransferFile('nope').ok
             && !parseTransferFile(JSON.stringify({ format: 'as-forma-building-transfer', version: 99, buildings: [] })).ok);
+        const v1 = parseTransferFile(JSON.stringify({ format: 'as-forma-building-transfer', version: 1, buildings: [{ path: 'root/a', centre: { x: 0, y: 0 }, height: 3 }] }));
+        check('transfer: a version 1 file still reads, with no other elements or presets',
+            v1.ok && v1.file.elements.length === 0 && v1.file.renderPresets.length === 0);
+    });
+
+    await test('element copy', () => {
+        const bytes = Uint8Array.from({ length: 70000 }, (_, i) => (i * 7) % 256);
+        check('elements: blob data survives base64 and back', JSON.stringify([...new Uint8Array(fromBase64(toBase64(bytes.buffer)))]) === JSON.stringify([...bytes]));
+        check('elements: category names read as words',
+            categoryLabel('site_limit') === 'Site limits' && categoryLabel('my-zones') === 'My zones' && categoryLabel('system:foo') === 'Other (foo)');
+
+        const footprint = { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'Polygon', coordinates: [[[0, 0], [10, 0], [10, 10], [0, 0]]] } }] };
+        const defs: Record<string, ElementDef> = {
+            site: { properties: { category: 'site_limit', name: 'Site' }, representations: { footprint: { kind: 'json', data: footprint } }, children: [] },
+            tree: { properties: {}, representations: { volumeMesh: { kind: 'blob', data: 'AAEC' } }, children: [] },
+            trees: { properties: { category: 'vegetation' }, representations: {}, children: [{ def: 'tree', key: 'a' }, { def: 'tree', key: 'b' }] },
+        };
+        const reordered = { ...defs, site: { ...defs.site, properties: { name: 'Other name', category: 'site_limit' } } };
+        check('elements: the hash ignores key order and names, but not content',
+            elementHash('site', defs) === elementHash('site', reordered)
+            && elementHash('site', defs) !== elementHash('site', { ...defs, site: { ...defs.site, representations: { footprint: { kind: 'json', data: { ...footprint, features: [] } } } } }));
+
+        const at = (x: number, y: number) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, 0, 1];
+        const { defs: parsed, elements } = parseCopiedElements(defs, [
+            { category: 'site_limit', transform: at(0, 0), def: 'site' },
+            { category: 'vegetation', transform: at(5, 5), def: 'trees' },
+            { category: 'vegetation', transform: at(50, 5), def: 'trees' },
+            { category: 'zone', transform: at(0, 0), def: 'missing' },
+        ]);
+        check('elements: parsing keeps complete elements and drops one whose definition is missing',
+            elements.length === 3 && Object.keys(parsed).length === 3 && elements.every((e) => e.hash.length === 16), elements.map((e) => e.category));
+        const looped = parseCopiedElements({ a: { properties: {}, representations: {}, children: [{ def: 'a' }] } }, [{ category: 'x', transform: at(0, 0), def: 'a' }]);
+        check('elements: a definition that contains itself is refused', looped.elements.length === 0);
+
+        const shift = { x: 7, y: -1.4 };
+        const target = [
+            { category: 'site_limit', hash: elements[0].hash, transform: at(7, -1.4) },
+            { category: 'vegetation', hash: elements[1].hash, transform: at(12.2, 3.6) },
+        ];
+        const plans = planElementCopy(elements, target, shift);
+        const site = plans.find((c) => c.category === 'site_limit');
+        const veg = plans.find((c) => c.category === 'vegetation');
+        check('elements: what the target already has (same content, same place after the offset) is not added again',
+            site?.alreadyHere === 1 && site.toAdd.length === 0 && veg?.alreadyHere === 1 && JSON.stringify(veg.toAdd) === '[2]', plans);
+        const moved = planElementCopy(elements, [{ ...target[0], transform: at(8, -1.4) }], shift);
+        check('elements: the same content 1 m away is a different element', moved.find((c) => c.category === 'site_limit')?.toAdd.length === 1, moved);
     });
 
     return results;
